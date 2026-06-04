@@ -12,7 +12,6 @@ from utils.multiprocessing_utils import clone_obj
 from utils.pose_utils import update_pose
 from utils.slam_utils import get_loss_mapping
 
-
 class BackEnd(mp.Process):
     def __init__(self, config):
         super().__init__()
@@ -37,6 +36,11 @@ class BackEnd(mp.Process):
         self.current_window = []
         self.initialized = not self.monocular
         self.keyframe_optimizers = None
+
+        # 周期性颜色微调参数
+        self.color_refine_counter = 0
+        self.color_refine_interval = 10      # 每10个关键帧执行一次
+        self.color_refine_iters = 500        # 每次微调500次迭代
 
     def set_hyperparams(self):
         self.save_results = self.config["Results"]["save_results"]
@@ -76,6 +80,7 @@ class BackEnd(mp.Process):
         self.current_window = []
         self.initialized = not self.monocular
         self.keyframe_optimizers = None
+        self.color_refine_counter = 0
 
         # remove all gaussians
         self.gaussians.prune_points(self.gaussians.unique_kfIDs >= 0)
@@ -85,6 +90,11 @@ class BackEnd(mp.Process):
 
     def initialize_map(self, cur_frame_idx, viewpoint):
         for mapping_iteration in range(self.init_itr_num):
+            if mapping_iteration > 0 and mapping_iteration % 100 == 0:
+                Log(
+                    "Initializing map",
+                    f"{mapping_iteration}/{self.init_itr_num}",
+                )
             self.iteration_count += 1
             render_pkg = render(
                 viewpoint, self.gaussians, self.pipeline_params, self.background
@@ -136,7 +146,7 @@ class BackEnd(mp.Process):
                 self.gaussians.optimizer.zero_grad(set_to_none=True)
 
         self.occ_aware_visibility[cur_frame_idx] = (n_touched > 0).long()
-        Log("Initialized map")
+        Log("Initialized map", f"{self.init_itr_num}/{self.init_itr_num}")
         return render_pkg
 
     def map(self, current_window, prune=False, iters=1):
@@ -231,7 +241,7 @@ class BackEnd(mp.Process):
             loss_mapping += 10 * isotropic_loss.mean()
             loss_mapping.backward()
             gaussian_split = False
-            ## Deinsifying / Pruning Gaussians
+            ## Densifying / Pruning Gaussians
             with torch.no_grad():
                 self.occ_aware_visibility = {}
                 for idx in range((len(current_window))):
@@ -239,8 +249,8 @@ class BackEnd(mp.Process):
                     n_touched = n_touched_acm[idx]
                     self.occ_aware_visibility[kf_idx] = (n_touched > 0).long()
 
-                # # compute the visibility of the gaussians
-                # # Only prune on the last iteration and when we have full window
+                # compute the visibility of the gaussians
+                # Only prune on the last iteration and when we have full window
                 if prune:
                     if len(current_window) == self.config["Training"]["window_size"]:
                         prune_mode = self.config["Training"]["prune_mode"]
@@ -271,7 +281,6 @@ class BackEnd(mp.Process):
                         if not self.initialized:
                             self.initialized = True
                             Log("Initialized SLAM")
-                        # # make sure we don't split the gaussians, break here.
                     return False
 
                 for idx in range(len(viewspace_point_tensor_acm)):
@@ -317,49 +326,72 @@ class BackEnd(mp.Process):
                     update_pose(viewpoint)
         return gaussian_split
 
-    def color_refinement(self):
-        Log("Starting color refinement")
-
-        iteration_total = 26000
-        for iteration in tqdm(range(1, iteration_total + 1)):
-            viewpoint_idx_stack = list(self.viewpoints.keys())
-            viewpoint_cam_idx = viewpoint_idx_stack.pop(
-                random.randint(0, len(viewpoint_idx_stack) - 1)
-            )
-            viewpoint_cam = self.viewpoints[viewpoint_cam_idx]
-            render_pkg = render(
-                viewpoint_cam, self.gaussians, self.pipeline_params, self.background
-            )
-            image, visibility_filter, radii = (
-                render_pkg["render"],
-                render_pkg["visibility_filter"],
-                render_pkg["radii"],
-            )
-
-            gt_image = viewpoint_cam.original_image.cuda()
-            Ll1 = l1_loss(image, gt_image)
-            loss = (1.0 - self.opt_params.lambda_dssim) * (
-                Ll1
-            ) + self.opt_params.lambda_dssim * (1.0 - ssim(image, gt_image))
+    def _online_color_refinement(self, iters=500):
+        """
+        周期性颜色微调：只优化颜色参数，冻结几何参数（位置、缩放、旋转、不透明度）。
+        每次随机选择一个关键帧进行优化，迭代 iters 次。
+        """
+        # 保存几何参数的原始 requires_grad 状态，并冻结它们
+        geo_attrs = ['_xyz', '_scaling', '_rotation', '_opacity']
+        original_grad_state = {}
+        for attr in geo_attrs:
+            if hasattr(self.gaussians, attr):
+                param = getattr(self.gaussians, attr)
+                original_grad_state[attr] = param.requires_grad
+                param.requires_grad_(False)
+        
+        # 确保颜色参数梯度开启
+        color_params = []
+        if hasattr(self.gaussians, '_features_dc'):
+            color_params.append(self.gaussians._features_dc)
+        if hasattr(self.gaussians, '_features_rest'):
+            color_params.append(self.gaussians._features_rest)
+        for p in color_params:
+            p.requires_grad_(True)
+        
+        for _ in range(iters):
+            if len(self.viewpoints) == 0:
+                break
+            kf_idx = random.choice(list(self.viewpoints.keys()))
+            viewpoint = self.viewpoints[kf_idx]
+            
+            render_pkg = render(viewpoint, self.gaussians, self.pipeline_params, self.background)
+            image = render_pkg["render"]
+            gt_image = viewpoint.original_image.cuda()
+            
+            loss = (1.0 - self.opt_params.lambda_dssim) * l1_loss(image, gt_image) + \
+                   self.opt_params.lambda_dssim * (1.0 - ssim(image, gt_image))
             loss.backward()
+            
             with torch.no_grad():
-                self.gaussians.max_radii2D[visibility_filter] = torch.max(
-                    self.gaussians.max_radii2D[visibility_filter],
-                    radii[visibility_filter],
-                )
                 self.gaussians.optimizer.step()
                 self.gaussians.optimizer.zero_grad(set_to_none=True)
-                self.gaussians.update_learning_rate(iteration)
-        Log("Map refinement done")
+        
+        # 恢复几何参数的梯度状态
+        for attr, grad_state in original_grad_state.items():
+            param = getattr(self.gaussians, attr)
+            param.requires_grad_(grad_state)
+        
+        Log(f"Online color refinement done ({iters} iterations)")
+
+    def color_refinement(self):
+        # 保留原方法，但不再被调用（前端不会发送该命令，或者我们直接跳过）
+        Log("Full color refinement method is replaced by periodic online refinement.")
+        pass
 
     def push_to_frontend(self, tag=None):
+        if tag is None:
+            tag = "sync_backend"
+
+        if tag == "sync_backend" and not self.frontend_queue.empty():
+            self.last_sent = 0
+            return
+
         self.last_sent = 0
         keyframes = []
         for kf_idx in self.current_window:
             kf = self.viewpoints[kf_idx]
             keyframes.append((kf_idx, kf.R.clone(), kf.T.clone()))
-        if tag is None:
-            tag = "sync_backend"
 
         msg = [tag, clone_obj(self.gaussians), self.occ_aware_visibility, keyframes]
         self.frontend_queue.put(msg)
@@ -390,8 +422,10 @@ class BackEnd(mp.Process):
                 elif data[0] == "unpause":
                     self.pause = False
                 elif data[0] == "color_refinement":
-                    self.color_refinement()
+                    # 完全跳过原始的大规模颜色精炼，因为我们已经使用周期性微调
+                    Log("Full color refinement skipped (using periodic online refinement)")
                     self.push_to_frontend()
+                    continue
                 elif data[0] == "init":
                     cur_frame_idx = data[1]
                     viewpoint = data[2]
@@ -415,7 +449,6 @@ class BackEnd(mp.Process):
                     self.viewpoints[cur_frame_idx] = viewpoint
                     self.current_window = current_window
                     self.add_next_kf(cur_frame_idx, viewpoint, depth_map=depth_map)
-
                     opt_params = []
                     frames_to_optimize = self.config["Training"]["pose_window"]
                     iter_per_kf = self.mapping_itr_num if self.single_thread else 10
@@ -472,6 +505,13 @@ class BackEnd(mp.Process):
 
                     self.map(self.current_window, iters=iter_per_kf)
                     self.map(self.current_window, prune=True)
+
+                    # 周期性颜色微调
+                    self.color_refine_counter += 1
+                    if self.color_refine_counter % self.color_refine_interval == 0:
+                        Log(f"Triggering periodic online color refinement (counter={self.color_refine_counter})")
+                        self._online_color_refinement(iters=self.color_refine_iters)
+
                     self.push_to_frontend("keyframe")
                 else:
                     raise Exception("Unprocessed data", data)
